@@ -11,6 +11,7 @@ vim.lsp.config('*', {
 })
 
 vim.lsp.enable({
+  -- 'basedpyright',
   -- 'clangd',
   'lua_ls',
   -- 'rust_analyzer',
