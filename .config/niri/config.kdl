@@ -39,12 +39,19 @@ input {
 // -------------------------------------------------------------------------
 // Configured for Thinkpad X1 Carbon Gen 6
 output "eDP-1" {
-    mode "2560x1440@60"
+    // mode "2560x1440@59.998"
     scale 1.5
+    transform "normal"
+    position x=427 y=1440
+}
+
+// Second Monitor
+output "HDMI-A-1" {
+    // mode "2560x1440@59.951"
+    scale 1
     transform "normal"
     position x=0 y=0
 }
-
 // -------------------------------------------------------------------------
 // VISUALS & LAYOUT
 // -------------------------------------------------------------------------
