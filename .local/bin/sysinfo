@@ -1,53 +1,104 @@
 #!/usr/bin/env bash
-# A small system info tool, mostly bash builtins
+# sysinfo: a small system info tool, mostly bash builtins
+
+shopt -s extglob nullglob
 
 c=$'\e[1;34m' r=$'\e[0m'
+
+# ---------------------------------------------------------------- helpers
+
+# first line of a file, empty if unreadable
 read1() { local v=; [[ -r $1 ]] && read -r v < "$1"; printf '%s' "$v"; }
 
-# OS / kernel / host
-os=Linux
-if [[ -r /etc/os-release ]]; then . /etc/os-release; os=${PRETTY_NAME:-$NAME}; fi
-kernel=$(read1 /proc/sys/kernel/osrelease)
-name=$(read1 /sys/class/dmi/id/product_name)
-ver=$(read1 /sys/class/dmi/id/product_version)
-host="$name${ver:+ $ver}"
+# parent pid of a pid, read from /proc/<pid>/status
+ppid_of() {
+  local k v
+  [[ -r /proc/$1/status ]] || return 1
+  while read -r k v; do
+    [[ $k == PPid: ]] && { printf '%s' "$v"; return 0; }
+  done < "/proc/$1/status"
+  return 1
+}
 
-# uptime
+is_shell() {
+  case $1 in
+    bash|zsh|fish|dash|ksh|mksh|tcsh|sh|nu|elvish|xonsh) return 0 ;;
+  esac
+  return 1
+}
+
+# processes that sit between a terminal and a shell and should be skipped
+is_wrapper() {
+  case $1 in
+    sudo|su|doas|login|sg|newgrp|script|env) return 0 ;;
+  esac
+  return 1
+}
+
+# ------------------------------------------------------ OS / kernel / host
+
+os=Linux
+if [[ -r /etc/os-release ]]; then
+  # subshell so os-release variables do not leak into this script
+  os=$(. /etc/os-release; printf '%s' "${PRETTY_NAME:-${NAME:-Linux}}")
+fi
+kernel=$(read1 /proc/sys/kernel/osrelease)
+product=$(read1 /sys/class/dmi/id/product_name)
+pver=$(read1 /sys/class/dmi/id/product_version)
+host="$product${pver:+ $pver}"
+
+# ----------------------------------------------------------------- uptime
+
 up=$(read1 /proc/uptime); up=${up%%.*}
 uptime_s="$((up/86400))d $((up%86400/3600))h $((up%3600/60))m"
 ((up < 86400)) && uptime_s=${uptime_s#0d }
 
-# CPU
+# -------------------------------------------------------------------- CPU
+
 cpu= threads=0
 while IFS=: read -r k v; do
   case $k in
     "model name"*) cpu=${v# } ;;
-    processor*) ((threads++)) ;;
+    processor*) ((++threads)) ;;
   esac
 done < /proc/cpuinfo
-cpu=${cpu//'(R)'/}; cpu=${cpu//'(TM)'/}; cpu=${cpu/ CPU/}; cpu=${cpu%% @*}
+cpu=${cpu//'(R)'/}; cpu=${cpu//'(TM)'/}
+cpu=${cpu/ CPU/}; cpu=${cpu%% @*}
+cpu=${cpu%% +([0-9])-Core Processor}   # AMD: "... 8-Core Processor"
+cpu=${cpu%% }
 
-# memory (values in kB)
+# -------------------------------------------------------- memory (in kB)
+
+total=0 avail=0
 while read -r k v _; do
   case $k in
     MemTotal:) total=$v ;;
     MemAvailable:) avail=$v ;;
   esac
 done < /proc/meminfo
-mem="$(((total-avail)/1024)) / $((total/1024)) MiB ($(((total-avail)*100/total))%)"
+mem=
+if ((total > 0)); then
+  used=$((total - avail))
+  mem="$((used/1024)) / $((total/1024)) MiB ($((used*100/total))%)"
+fi
 
-# disk
-{ read -r _; read -r _ size used _ pct _; } < <(df -Ph / 2>/dev/null)
-disk="$used / $size ($pct)"
+# ------------------------------------------------------------------- disk
 
-# battery
+disk=
+if { read -r _; read -r _ size dused _ pct _; } < <(df -Ph / 2>/dev/null); then
+  disk="$dused / $size ($pct)"
+fi
+
+# ---------------------------------------------------------------- battery
+
 bat=
 for d in /sys/class/power_supply/BAT*; do
   [[ -r $d/capacity ]] || continue
   bat+="${bat:+, }$(read1 "$d/capacity")% [$(read1 "$d/status")]"
 done
 
-# packages
+# --------------------------------------------------------------- packages
+
 pkgs=
 if command -v pacman >/dev/null; then
   mapfile -t p < <(pacman -Qq); pkgs="${#p[@]} (pacman)"
@@ -57,13 +108,58 @@ elif command -v rpm >/dev/null; then
   mapfile -t p < <(rpm -qa); pkgs="${#p[@]} (rpm)"
 fi
 
-# desktop session and terminal
+# ------------------------------------------------------------------ shell
+# The script itself always runs in bash (see the shebang), so look at the
+# process that launched it. Fall back to the login shell ($SHELL).
+
+shell_pid=$PPID
+sh=$(read1 "/proc/$shell_pid/comm")
+if ! is_shell "$sh"; then
+  sh=${SHELL##*/}
+  shell_pid=
+fi
+
+shver=
+case $sh in
+  bash) shver=${BASH_VERSION%%(*} ;;
+  fish|zsh)
+    # --version output is translated by locale, so force C and pick out
+    # the first version-like number ("fish, version 4.0.2", "zsh 5.9 (...)")
+    v=$(LC_ALL=C "$sh" --version 2>/dev/null)
+    [[ $v =~ [0-9]+(\.[0-9]+)+ ]] && shver=${BASH_REMATCH[0]}
+    ;;
+esac
+shell="$sh${shver:+ $shver}"
+
+# --------------------------------------------------------------- terminal
+# Walk up from the shell, skipping nested shells and wrappers like sudo;
+# the first other process is the terminal (or tmux, nvim, ssh, ...).
+
+term=
+if [[ -n $shell_pid ]]; then
+  pid=$(ppid_of "$shell_pid")
+  while [[ -n $pid ]] && ((pid > 1)); do
+    comm=$(read1 "/proc/$pid/comm")
+    if is_shell "$comm" || is_wrapper "$comm"; then
+      pid=$(ppid_of "$pid")
+      continue
+    fi
+    case $comm in
+      sshd*) term=ssh ;;
+      *) term=${comm%%:*} ;;   # "tmux: server" -> "tmux"
+    esac
+    break
+  done
+fi
+term=${term:-${TERM_PROGRAM:-${TERM:-}}}
+
+# -------------------------------------------------------- desktop session
+
 wm=${XDG_CURRENT_DESKTOP:-${XDG_SESSION_DESKTOP:-}}
 command -v pgrep >/dev/null && pgrep -x noctalia >/dev/null && wm+="${wm:+ + }Noctalia"
-term=${TERM:-}
-shell="bash ${BASH_VERSION%%(*}"
 
-# header: user@hostname and an underline of the same width
+# ----------------------------------------------------------------- output
+
 user=${USER:-$(id -un)}
 hname=$(read1 /proc/sys/kernel/hostname)
 line="$user@$hname"
