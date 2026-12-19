@@ -16,6 +16,8 @@ if [ ! -d "$GIT_DIR" ]; then
     git clone --bare "$REPO" "$GIT_DIR"
     dot config status.showUntrackedFiles no
     dot config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
+    dot fetch -q origin
+    dot branch -q --set-upstream-to=origin/main main
     first=1
 fi
 
