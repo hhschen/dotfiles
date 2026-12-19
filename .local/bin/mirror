@@ -1,110 +1,597 @@
 #!/usr/bin/env python3
+"""
+mirror: Pick countries, rank their Arch Linux mirrors by download speed, and update the pacman mirrorlist.
+usage: sudo mirror
+"""
 
-import os
-import sys
+import argparse
+import curses
+import http.client
 import json
-import urllib.request
+import locale
+import os
+import shutil
+import sys
+import tempfile
+import threading
 import time
+import urllib.request
+from curses.textpad import rectangle
+from dataclasses import dataclass
+from pathlib import Path
 
 JSON_URL = "https://archlinux.org/mirrors/status/json/"
-
-# ====== Parameter ======
-RETRY = 3
+PROTOCOLS = ("https",)  # Add "http" to also test plain-HTTP mirrors
+ATTEMPTS = 3            # Max attempts per mirror (stops on first success)
 CHUNK_SIZE = 1024 * 64
-OUTPUT_FILE = "/etc/pacman.d/mirrorlist"
+OUTPUT_FILE = Path("/etc/pacman.d/mirrorlist")
 TEST_FILE = "extra/os/x86_64/extra.db"
-PRE_SELECT = 6
-# ========================
+TIMEOUT = 10            # Timeout for each connect/read operation (seconds)
+MAX_DOWNLOAD_TIME = 15  # Cut a download off after this long and rank it by its partial speed (seconds)
+USER_AGENT = "update-mirrorlist/3.0"
+BOX_WIDTH = 100         # Max size of the centred box; it shrinks with the terminal
+BOX_HEIGHT = 28
+MiB = 1024**2
+RED, BOLD, RESET = "\033[31m", "\033[1m", "\033[0m"
+WORLDWIDE = "Worldwide"  # Name shown for mirrors without a country (CDNs, geo-balanced hosts)
+
+# URLError, timeouts and resets are OSError; bad or incomplete responses are HTTPException
+NETWORK_ERRORS = (OSError, http.client.HTTPException)
+
+
+# ---------- Mirror data ----------
+
+@dataclass
+class Mirror:
+    url: str
+    code: str
+    delay: int | None
+    score: float | None
+    status: str = "pending"   # pending / testing / ok / failed / stopped
+    speed: float = 0.0        # bytes/s
+    partial: bool = False     # True if the download was cut off at MAX_DOWNLOAD_TIME
+    attempt: int = 0
+    error: str = ""
+    include: bool = True      # Whether it goes into the mirrorlist
+
+    @classmethod
+    def from_status(cls, m):
+        return cls(m["url"], m.get("country_code") or "", m.get("delay"), m.get("score"))
+
+
+def open_url(url):
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    return urllib.request.urlopen(req, timeout=TIMEOUT)
+
 
 def fetch_json():
-    with urllib.request.urlopen(JSON_URL, timeout=10) as response:
-        return json.loads(response.read().decode())
+    with open_url(JSON_URL) as response:
+        return json.load(response)
 
-def filter_mirrors(data):
-    mirrors = []
+
+def group_by_country(data):
+    """Return {country_code: (country_name, [usable mirror dicts])}."""
+    groups = {}
     for m in data["urls"]:
-        if (
-            m["country"] == "Taiwan"
-            and m["protocol"] == "https"
-            and m["active"] is True
-            and m["completion_pct"] == 1
-        ):
-            mirrors.append(m)
-    print(f"  符合條件的台灣鏡像數量: {len(mirrors)}")
-    return mirrors
+        if (m.get("protocol") in PROTOCOLS and m.get("active")
+                and m.get("completion_pct") == 1):
+            code = m.get("country_code") or ""
+            groups.setdefault(code, (m.get("country") or WORLDWIDE, []))[1].append(m)
+    return groups
 
-def test_speed(mirror):
-    speeds = []
-    url = mirror["url"] + TEST_FILE
-    mirror_delay = mirror.get("delay", None)
-    for attempt in range(RETRY):
+
+# ---------- Speed test ----------
+
+class Cancelled(Exception):
+    """Raised inside a download once the user stops testing."""
+
+
+def measure(url, stop, report):
+    """Download url once and return (bytes/s, partial). Connection setup is excluded from the speed."""
+    began = time.monotonic()
+    with open_url(url) as response:
+        length = response.headers.get("Content-Length", "")
+        expected = int(length) if length.isdigit() else None
+        start = time.perf_counter()
+        total, speed = 0, 0.0
+        while chunk := response.read(CHUNK_SIZE):
+            total += len(chunk)
+            speed = total / max(time.perf_counter() - start, 1e-9)
+            report(total, expected, speed)
+            if stop.is_set():
+                raise Cancelled
+            if time.monotonic() - began > MAX_DOWNLOAD_TIME:
+                return speed, True  # Too slow to finish; rank it by what arrived so far
+
+    # Chunked read() may not raise on an early disconnect, so check explicitly
+    if total == 0 or (expected is not None and total != expected):
+        raise OSError(f"Incomplete download ({total}/{expected or '?'} bytes)")
+    return speed, False
+
+
+class Tester(threading.Thread):
+    """Test mirrors one at a time in the background; the UI thread only reads the state.
+
+    Sequential on purpose: parallel downloads compete for bandwidth and skew results.
+    """
+
+    def __init__(self, mirrors):
+        super().__init__(daemon=True)
+        self.mirrors = mirrors
+        self.lock = threading.Lock()   # Guards the Mirror fields
+        self.stopped = threading.Event()
+        self.progress = None           # (received, expected, speed) of the running download
+        self.finished = False
+
+    def run(self):
         try:
-            req = urllib.request.Request(url)
-            start = time.time()
-            with urllib.request.urlopen(req, timeout=30) as r:
-                total = 0
-                while True:
-                    chunk = r.read(CHUNK_SIZE)
-                    if not chunk:
-                        break
-                    total += len(chunk)
-            elapsed = time.time() - start
-            if elapsed > 0:
-                speeds.append(total / elapsed)
-            break
-        except Exception as e:
-            print(f"󰌙 {mirror['url']} 嘗試 {attempt+1} 失敗: {e}")
-            continue
-    avg_speed = sum(speeds) / len(speeds) if speeds else 0
-    return {"url": mirror["url"], "speed": avg_speed, "delay": mirror_delay}
+            for m in self.mirrors:
+                with self.lock:
+                    if self.stopped.is_set():
+                        return
+                    m.status = "testing"
+                self._test(m)
+        finally:
+            self.finished = True
 
-def rank_mirrors(results):
-    # 排序依實際下載速度
-    return sorted(results, key=lambda x: x["speed"], reverse=True)
+    def _test(self, m):
+        for attempt in range(1, ATTEMPTS + 1):
+            with self.lock:
+                m.attempt = attempt
+            self.progress = None
+            try:
+                speed, partial = measure(m.url + TEST_FILE, self.stopped, self._report)
+            except Cancelled:
+                return
+            except NETWORK_ERRORS as e:
+                with self.lock:
+                    m.error = str(e)
+                if attempt < ATTEMPTS and self.stopped.wait(1):
+                    return
+            else:
+                with self.lock:
+                    if not self.stopped.is_set():
+                        m.status, m.speed, m.partial, m.error = "ok", speed, partial, ""
+                return
+        with self.lock:
+            if not self.stopped.is_set():
+                m.status = "failed"
 
-def write_output(ranked):
-    with open(OUTPUT_FILE, "w") as f:
-        for r in ranked:
-            f.write(f"Server = {r['url']}$repo/os/$arch\n")
-    print(f" mirrorlist 已寫入: {OUTPUT_FILE}")
+    def _report(self, received, expected, speed):
+        self.progress = (received, expected, speed)  # One assignment, so readers never see a torn tuple
+
+    def stop(self):
+        """Stop testing. The mirror under test is marked as stopped and is not ranked."""
+        with self.lock:
+            self.stopped.set()
+            for m in self.mirrors:
+                if m.status == "testing":
+                    m.status = "stopped"
+
+
+# ---------- Formatting ----------
+
+def fmt_speed(speed, partial=False):
+    """MB/s with two decimals; '~' marks a speed measured on a cut-off download."""
+    return f"{'~' if partial else ''}{speed / MiB:.2f}"
+
+
+def fmt_delay(seconds):
+    """Format the mirror's sync delay, e.g. 7m or 2h05m."""
+    if seconds is None:
+        return "-"
+    minutes = int(seconds) // 60
+    return f"{minutes // 60}h{minutes % 60:02d}m" if minutes >= 60 else f"{minutes}m"
+
+
+def progress_text(progress, attempt, err):
+    received, expected, speed = progress or (0, None, 0.0)
+    if expected:
+        frac = min(received / expected, 1.0)
+        bar = f"[{'#' * int(frac * 24):-<24}] {frac:4.0%}"
+    else:
+        bar = f"{received / MiB:6.1f} MiB"
+    text = f"{bar}  {speed / MiB:7.2f} MB/s  attempt {attempt}/{ATTEMPTS}"
+    if attempt > 1 and err:
+        text += f"  (last error: {err})"
+    return text
+
+
+# ---------- TUI ----------
+
+STYLE = {}
+ESC = "\x1b"
+ENTER = {"\n", "\r", curses.KEY_ENTER}
+BACKSPACE = {"\x7f", "\b", curses.KEY_BACKSPACE}
+SYMBOL = {"pending": " ", "testing": ">", "ok": "✓", "failed": "✗", "stopped": "-"}
+BACK = object()  # review() result: go back to the country picker
+
+
+def init_ui():
+    try:
+        curses.curs_set(0)
+    except curses.error:
+        pass  # Terminal can't hide the cursor
+    STYLE.update(border=0, title=curses.A_BOLD, dim=curses.A_DIM, ok=0,
+                 failed=curses.A_BOLD, testing=curses.A_BOLD, accent=curses.A_BOLD)
+    if curses.has_colors():
+        try:
+            curses.use_default_colors()
+            background = -1
+        except curses.error:
+            background = curses.COLOR_BLACK
+        colors = (curses.COLOR_GREEN, curses.COLOR_RED, curses.COLOR_YELLOW, curses.COLOR_CYAN)
+        for pair, color in enumerate(colors, 1):
+            curses.init_pair(pair, color, background)
+        STYLE.update(border=curses.color_pair(4), title=curses.color_pair(4) | curses.A_BOLD,
+                     ok=curses.color_pair(1), failed=curses.color_pair(2),
+                     testing=curses.color_pair(3) | curses.A_BOLD,
+                     accent=curses.color_pair(3) | curses.A_BOLD)
+    STYLE["pending"] = STYLE["stopped"] = STYLE["dim"]
+
+
+def put(win, y, x, text, attr=0):
+    """addstr that clips to the window instead of raising."""
+    h, w = win.getmaxyx()
+    if 0 <= y < h and 0 <= x < w:
+        try:
+            win.addstr(y, x, text[: w - x], attr)
+        except curses.error:
+            pass  # Writing the bottom-right cell raises after drawing it
+
+
+def read_key(win):
+    try:
+        return win.get_wch()
+    except curses.error:
+        return None  # Timed out with no key pressed
+
+
+def navigate(key, cursor, count, page):
+    """Return the new cursor for a movement key, or None if key isn't one."""
+    moves = {curses.KEY_UP: -1, "k": -1, curses.KEY_DOWN: 1, "j": 1,
+             curses.KEY_PPAGE: -page, curses.KEY_NPAGE: page}
+    if key in moves:
+        cursor += moves[key]
+    elif key in (curses.KEY_HOME, "g"):
+        cursor = 0
+    elif key in (curses.KEY_END, "G"):
+        cursor = count - 1
+    else:
+        return None
+    return max(0, min(cursor, count - 1))
+
+
+def scroll(cursor, top, height, count):
+    """Return a first visible row that keeps the cursor on screen."""
+    top = max(min(top, cursor), cursor - height + 1)
+    return max(0, min(top, count - height))
+
+
+class Frame:
+    """The inside of the centred box. put() takes coordinates relative to it and clips to it."""
+
+    def __init__(self, win, y, x, h, w):
+        self.win, self.y, self.x, self.h, self.w = win, y, x, h, w
+
+    def put(self, y, x, text, attr=0):
+        if 0 <= y < self.h and 0 <= x < self.w:
+            put(self.win, self.y + y, self.x + x, text[: self.w - x], attr)
+
+
+def draw_frame(win, title, status, keys, keys_attr=None):
+    """Clear the screen and draw a centred box with the title and status on its top edge
+    and the key help on its bottom edge. Return the Frame for the inside."""
+    screen_h, screen_w = win.getmaxyx()
+    box_h = min(screen_h, max(6, min(screen_h - 2, BOX_HEIGHT)))
+    box_w = min(screen_w, max(30, min(screen_w - 4, BOX_WIDTH)))
+    top, left = (screen_h - box_h) // 2, (screen_w - box_w) // 2
+    bottom, right = top + box_h - 1, left + box_w - 1
+
+    win.erase()
+    win.attron(STYLE["border"])
+    try:
+        rectangle(win, top, left, bottom, right)
+    except curses.error:
+        pass  # The box touches the bottom-right cell on a tiny terminal
+    win.attroff(STYLE["border"])
+
+    status = f" {status} "
+    put(win, top, right - len(status) - 1, status, STYLE["title"])
+    put(win, top, left + 2, f" {title} "[: max(0, box_w - len(status) - 6)], STYLE["title"])
+    put(win, bottom, left + 2, f" {keys} "[: box_w - 4],
+        STYLE["dim"] if keys_attr is None else keys_attr)
+    return Frame(win, top + 1, left + 1, box_h - 2, box_w - 2)
+
+
+def pick_countries(win, countries, preselect):
+    """Let the user tick countries. countries is [(code, name, count)]; return chosen codes or None."""
+    chosen = {code for code, _, _ in countries if code in preselect}
+    name_w = min(max(len(name) for _, name, _ in countries), 32)
+    cursor = next((i for i, c in enumerate(countries) if c[0] in chosen), 0)
+    query, typing, top = "", False, 0
+    while True:
+        visible = [c for c in countries if query.lower() in f"{c[0]} {c[1]}".lower()]
+        cursor = max(0, min(cursor, len(visible) - 1))
+        keys = ("type to filter  Enter/Esc done" if typing else
+                "↑↓/jk move  Space tick  / filter  Enter test  q quit")
+        f = draw_frame(win, "Arch mirror ranker: choose countries", f"{len(chosen)} ticked", keys)
+        if typing or query:
+            f.put(0, 1, f"/{query}{'_' if typing else ''}", STYLE["accent"])
+        else:
+            f.put(0, 1, "Tick several to rank them together; "
+                        "with none ticked, Enter tests the highlighted one", STYLE["dim"])
+        list_h = max(1, f.h - 1)
+        top = scroll(cursor, top, list_h, len(visible))
+        for row, (code, name, count) in enumerate(visible[top:top + list_h]):
+            ticked = code in chosen
+            plural = "" if count == 1 else "s"
+            line = f" [{'x' if ticked else ' '}] {code or '--':<2}  {name:<{name_w}}  {count:>3} mirror{plural}"
+            attr = STYLE["ok"] if ticked else 0
+            if top + row == cursor:
+                line, attr = line.ljust(f.w), attr | curses.A_REVERSE
+            f.put(1 + row, 0, line, attr)
+        if not visible:
+            f.put(1, 1, "No match", STYLE["dim"])
+
+        key = read_key(win)
+        if typing:
+            if key in ENTER or key == ESC:
+                typing = False
+            elif key in BACKSPACE:
+                query = query[:-1]
+            elif isinstance(key, str) and key.isprintable():
+                query, cursor = query + key, 0
+            elif (new := navigate(key, cursor, len(visible), list_h)) is not None:
+                cursor = new
+        elif (new := navigate(key, cursor, len(visible), list_h)) is not None:
+            cursor = new
+        elif key == " " and visible:
+            chosen ^= {visible[cursor][0]}
+            cursor = min(cursor + 1, len(visible) - 1)
+        elif key == "/":
+            typing = True
+        elif key == ESC and query:
+            query = ""
+        elif key in ENTER:
+            if chosen:
+                return [code for code, _, _ in countries if code in chosen]
+            if visible:
+                return [visible[cursor][0]]
+        elif key in ("q", ESC):
+            return None
+
+
+def draw_tests(win, tester, title):
+    mirrors = tester.mirrors
+    with tester.lock:
+        rows = [(m.status, m.speed, m.partial, m.attempt, m.error) for m in mirrors]
+    done = sum(status in ("ok", "failed") for status, *_ in rows)
+    current = next((i for i, row in enumerate(rows) if row[0] == "testing"), None)
+    f = draw_frame(win, f"Testing {len(mirrors)} mirrors: {title}", f"{done}/{len(mirrors)}",
+                      "s stop and rank what's done  q quit")
+    if current is not None:
+        _, _, _, attempt, err = rows[current]
+        f.put(0, 1, progress_text(tester.progress, attempt, err), STYLE["testing"])
+
+    list_h = max(1, f.h - 1)
+    top = max(0, min((current or 0) - list_h // 2, len(mirrors) - list_h))  # Keep the current one centred
+    for row in range(min(list_h, len(mirrors) - top)):
+        m = mirrors[top + row]
+        status, speed, partial, _, err = rows[top + row]
+        result = {"ok": f"{fmt_speed(speed, partial)} MB/s", "failed": "failed",
+                  "testing": "testing", "stopped": "stopped"}.get(status, "")
+        line = f" {SYMBOL[status]} {result:>12}  {m.code or '--':<2}  {m.url}"
+        if status == "failed":
+            line += f"  {err}"
+        f.put(1 + row, 0, line, STYLE[status])
+
+
+def run_tests(win, mirrors, title):
+    """Show live progress while testing. Return True to go on to the results, False to quit."""
+    tester = Tester(mirrors)
+    tester.start()
+    win.timeout(100)  # Redraw ten times a second while waiting for keys
+    try:
+        while not tester.finished:
+            draw_tests(win, tester, title)
+            key = read_key(win)
+            if key in ("s", "q", ESC):
+                tester.stop()
+                return key == "s"
+        return True
+    finally:
+        win.timeout(-1)
+
+
+def review(win, mirrors, output, dry_run):
+    """Show the ranking and let the user untick mirrors. Return the mirrors to write, BACK or None."""
+    ranked = sorted((m for m in mirrors if m.status == "ok"), key=lambda m: m.speed, reverse=True)
+    rows = ranked + [m for m in mirrors if m.status != "ok"]
+    label = {"failed": "failed", "stopped": "stopped", "pending": "untested"}
+    cursor, top, confirming, notice = 0, 0, False, ""
+    while True:
+        picked = [m for m in ranked if m.include]
+        if confirming:
+            keys, keys_attr = f"Write {len(picked)} mirrors to {output}? [y/N]", STYLE["accent"]
+        elif notice:
+            keys, keys_attr = notice, STYLE["failed"]
+        else:
+            action = "print" if dry_run else "write"
+            keys, keys_attr = f"↑↓/jk move  Space tick  a all/none  Enter {action}  b back  q quit", None
+        notice = ""
+        f = draw_frame(win, f"Results: {len(ranked)} ranked, {len(rows) - len(ranked)} not ranked",
+                          f"{len(picked)} ticked", keys, keys_attr)
+        f.put(0, 0, f"      {'#':>3}  {'MB/s':>8}  {'Delay':>6}  CC  URL", curses.A_BOLD)
+        list_h = max(1, f.h - 1)
+        top = scroll(cursor, top, list_h, len(rows))
+        for row, m in enumerate(rows[top:top + list_h]):
+            i = top + row
+            if i < len(ranked):
+                line = (f" [{'x' if m.include else ' '}] {i + 1:>3}  {fmt_speed(m.speed, m.partial):>8}"
+                        f"  {fmt_delay(m.delay):>6}  {m.code or '--':<2}  {m.url}")
+                attr = 0 if m.include else STYLE["dim"]
+            else:
+                line = (f"  {SYMBOL[m.status]}  {'':>3}  {label[m.status]:>8}"
+                        f"  {fmt_delay(m.delay):>6}  {m.code or '--':<2}  {m.url}  {m.error}")
+                attr = STYLE[m.status]
+            if i == cursor:
+                line, attr = line.ljust(f.w), attr | curses.A_REVERSE
+            f.put(1 + row, 0, line, attr)
+        if not rows:
+            f.put(1, 1, "Nothing was tested", STYLE["dim"])
+
+        key = read_key(win)
+        if confirming:
+            confirming = False
+            if key in ("y", "Y"):
+                return picked
+        elif (new := navigate(key, cursor, len(rows), list_h)) is not None:
+            cursor = new
+        elif key == " " and cursor < len(ranked):
+            ranked[cursor].include = not ranked[cursor].include
+            cursor = min(cursor + 1, len(ranked) - 1)
+        elif key == "a" and ranked:
+            include = not all(m.include for m in ranked)
+            for m in ranked:
+                m.include = include
+        elif key in ENTER:
+            if not picked:
+                notice = "Nothing to write: tick at least one ranked mirror (b to pick other countries)"
+            elif dry_run:
+                return picked
+            else:
+                confirming = True
+        elif key == "b":
+            return BACK
+        elif key in ("q", ESC):
+            return None
+
+
+def tui(win, groups, preselect, output, dry_run):
+    """Run picker -> tests -> review. Return (mirrors to write, country names) or None if cancelled."""
+    init_ui()
+    countries = sorted(((code, name, len(ms)) for code, (name, ms) in groups.items()),
+                       key=lambda c: (c[0] != "", c[1]))  # Worldwide first, then by name
+    while True:
+        codes = pick_countries(win, countries, preselect)
+        if codes is None:
+            return None
+        names = [groups[code][0] for code in codes]
+        # Best official score first, so stopping early still covers the likeliest winners
+        mirrors = sorted((Mirror.from_status(m) for code in codes for m in groups[code][1]),
+                         key=lambda m: float("inf") if m.score is None else m.score)
+        if not run_tests(win, mirrors, ", ".join(names)):
+            return None
+        picked = review(win, mirrors, output, dry_run)
+        if picked is not BACK:
+            return None if picked is None else (picked, names)
+        preselect = set(codes)
+
+
+# ---------- Output ----------
+
+def print_ranking(picked):
+    print("===== Ranking =====")
+    print(f"{'Rank':<4} {'Speed (MB/s)':>12} {'Delay':>7}  URL")
+    print("-" * 60)
+    for i, m in enumerate(picked, 1):
+        print(f"#{i:<3} {fmt_speed(m.speed, m.partial):>12} {fmt_delay(m.delay):>7}  {m.url}")
+
+
+def build_mirrorlist(picked, names):
+    header = (f"# Generated at: {time.strftime('%Y-%m-%d %H:%M:%S %z')}\n"
+              f"# Countries: {', '.join(names)}\n")
+    return header + "".join(f"Server = {m.url}$repo/os/$arch\n" for m in picked)
+
+
+def write_atomically(path, content):
+    """Back up, then atomically replace via a temp file to avoid half-written output."""
+    path = path.resolve()  # If it is a symlink, update its target
+    if path.exists():
+        backup = path.with_name(path.name + ".bak")
+        shutil.copy2(path, backup)
+        print(f"  Backed up original file to: {backup}")
+
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w", encoding="utf-8", dir=path.parent,
+            prefix=f".{path.name}.", delete=False,
+        ) as f:
+            tmp = Path(f.name)
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        tmp.chmod(0o644)  # Temp files default to 0600; make it readable by other users
+        os.replace(tmp, path)
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("-n", "--dry-run", action="store_true",
+                        help="test and show results without writing (no sudo needed)")
+    parser.add_argument("-o", "--output", type=Path, default=OUTPUT_FILE,
+                        help="output path (default: %(default)s)")
+    parser.add_argument("-c", "--country", action="append", default=[], metavar="CODE",
+                        help="pre-tick a country in the picker, e.g. -c TW -c JP")
+    return parser.parse_args()
+
+
+def error(message):
+    print(f"{RED}{BOLD}❌ Error: {message}{RESET}", file=sys.stderr)
 
 
 def main():
-    RED = "\033[31m"
-    RESET = "\033[0m"
-    BOLD = "\033[1m"
-    if os.geteuid() != 0:
-        print(f"{RED}{BOLD}❌ 錯誤：權限不足！{RESET}")
-        print(f"{RED}此腳本需要修改 {OUTPUT_FILE}，請使用 'sudo' 執行。{RESET}")
-        print(f"建議用法: {BOLD}mirror-update{RESET}")
-        sys.exit(1)
+    args = parse_args()
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        error("This is an interactive program; run it in a terminal.")
+        return 1
 
-    data = fetch_json()
-    mirrors = filter_mirrors(data)
+    # Atomic writes need directory write access; check before spending time on tests
+    if not args.dry_run and not os.access(args.output.resolve().parent, os.W_OK):
+        error(f"Cannot write to {args.output}. Run with sudo or use --dry-run.")
+        return 1
 
-    if len(mirrors) > PRE_SELECT:
-        mirrors.sort(key=lambda x: x.get("score") if x.get("score") is not None else 999)
-        mirrors = mirrors[:PRE_SELECT]
+    print("Fetching mirror status ...")
+    try:
+        groups = group_by_country(fetch_json())
+    except (*NETWORK_ERRORS, ValueError, KeyError) as e:
+        error(f"Failed to fetch the mirror list: {e}")
+        return 1
+    if not groups:
+        error("The mirror status lists no usable mirrors.")
+        return 1
 
-    print(f"⚡ 開始單線程測速，共 {len(mirrors)} 個鏡像...")
-    results = []
-    for mirror in mirrors:
-        print(f"⏳ 測試 {mirror['url']} ...")
-        result = test_speed(mirror)
-        results.append(result)
+    os.environ.setdefault("ESCDELAY", "25")  # Make Esc respond without curses' default 1 s wait
+    locale.setlocale(locale.LC_ALL, "")
+    preselect = {code.upper() for code in args.country}
+    outcome = curses.wrapper(tui, groups, preselect, args.output, args.dry_run)
+    if outcome is None:
+        print("Cancelled. No files were modified.")
+        return 0
 
-    results = [r for r in results if r and r["speed"] > 0]
+    picked, names = outcome
+    print_ranking(picked)
+    content = build_mirrorlist(picked, names)
+    if args.dry_run:
+        print(f"\n{content}", end="")
+        return 0
+    try:
+        write_atomically(args.output, content)
+    except OSError as e:
+        error(f"Write failed: {e}")
+        return 1
+    print(f"✓ mirrorlist written to: {args.output}")
+    return 0
 
-    ranked = rank_mirrors(results)
-    print("\n===== 排名結果 =====")
-    print(f"{'Rank':<4} {'Speed (MB/s)':>12} {'Delay(s)':>10} URL")
-    print("-" * 60)
-    for i, r in enumerate(ranked, 1):
-        speed_mb = r['speed'] / 1024 / 1024
-        delay = r['delay'] if r['delay'] is not None else '-'
-        print(f"#{i:<3} {speed_mb:>12.2f} {delay:>10} {r['url']}")
-
-    write_output(ranked)
 
 if __name__ == "__main__":
-    main()
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("\nInterrupted.", file=sys.stderr)
+        sys.exit(130)

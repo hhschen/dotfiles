@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# git-cz: interactive Conventional Commits helper
+# Usage: git cz [extra git commit args, e.g. -a, --no-verify]
+
+set -euo pipefail
+
+types=(feat fix docs style refactor perf test ci chore revert)
+descs=(
+  "A new feature"
+  "A bug fix"
+  "Documentation only changes"
+  "Formatting, whitespace, etc. (no logic change)"
+  "Code change that neither fixes a bug nor adds a feature"
+  "Performance improvement"
+  "Add or update tests"
+  "CI configuration"
+  "Build, tooling, dependencies, misc"
+  "Revert a previous commit"
+)
+
+# Colors: only when stderr is a terminal and NO_COLOR is unset
+if [[ -t 2 && -z "${NO_COLOR:-}" ]]; then
+  BOLD=$'\e[1m' HINT=$'\e[34m' RED=$'\e[31m' GREEN=$'\e[32m'
+  YELLOW=$'\e[33m' CYAN=$'\e[36m' RESET=$'\e[0m'
+else
+  BOLD="" HINT="" RED="" GREEN="" YELLOW="" CYAN="" RESET=""
+fi
+
+ask() { # ask <question> [hint] -> REPLY
+  printf '%s?%s %s%s%s' "$CYAN" "$RESET" "$BOLD" "$1" "$RESET" >&2
+  [[ -n "${2:-}" ]] && printf ' %s%s%s' "$HINT" "$2" "$RESET" >&2
+  printf ' ' >&2
+  IFS= read -r REPLY || { echo >&2; exit 1; }
+}
+
+err() { printf '  %s%s%s\n' "$RED" "$1" "$RESET" >&2; }
+die() { printf '%s%s%s\n' "$RED" "$1" "$RESET" >&2; exit 1; }
+
+# Must be inside a git work tree
+git rev-parse --is-inside-work-tree >/dev/null 2>&1 || die "Not a git repository."
+
+# Bail out early if the commit would be empty
+if git rev-parse --verify -q HEAD >/dev/null; then
+  changes=$(git diff --cached --name-only)
+else
+  changes=$(git ls-files --cached)   # no commits yet
+fi
+# -a/--all also commits modified or deleted tracked files (never untracked ones)
+if [[ -z "$changes" && ( " $* " == *" -a "* || " $* " == *" --all "* ) ]]; then
+  changes=$(git ls-files --modified --deleted)
+fi
+if [[ -z "$changes" ]]; then
+  if [[ -n "$(git ls-files --others --exclude-standard)" ]]; then
+    die "Nothing to commit; only untracked files (run git add <file> first, -a does not include them)."
+  fi
+  die "Nothing to commit (run git add first, or use git cz -a for tracked files)."
+fi
+
+# 1. type
+printf '%s?%s %sSelect the type of change:%s\n' "$CYAN" "$RESET" "$BOLD" "$RESET" >&2
+for i in "${!types[@]}"; do
+  printf '  %s%2d)%s %s%-9s%s %s%s%s\n' "" $((i + 1)) "$RESET" \
+    "$GREEN" "${types[$i]}" "$RESET" "" "${descs[$i]}" "$RESET" >&2
+done
+while :; do
+  ask "Type" "(number or name)"
+  if [[ "$REPLY" =~ ^[0-9]+$ ]] && ((REPLY >= 1 && REPLY <= ${#types[@]})); then
+    type=${types[$((REPLY - 1))]}; break
+  fi
+  for t in "${types[@]}"; do [[ "$REPLY" == "$t" ]] && type=$t && break 2; done
+  err "Invalid choice."
+done
+
+# 2. scope
+ask "Scope" "(optional)"
+scope=$REPLY
+
+# 3. subject
+while :; do
+  ask "Subject" "(required, imperative mood)"
+  subject=$REPLY
+  [[ -n "$subject" ]] || { err "Subject cannot be empty."; continue; }
+  if ((${#subject} > 50)); then
+    printf '  %sLonger than 50 chars (%d).%s\n' "$YELLOW" "${#subject}" "$RESET" >&2
+    ask "Use anyway?" "[y/N]"
+    [[ "$REPLY" =~ ^[Yy]$ ]] || continue
+  fi
+  break
+done
+
+# 4. body (multi-line, ends at an empty line)
+printf '%s?%s %sBody%s %s(why this change; empty line to finish, Enter to skip)%s\n' \
+  "$CYAN" "$RESET" "$BOLD" "$RESET" "$HINT" "$RESET" >&2
+body=""
+while :; do
+  printf '%s>%s ' "$HINT" "$RESET" >&2
+  IFS= read -r REPLY || { echo >&2; exit 1; }
+  [[ -z "$REPLY" ]] && break
+  body+="$REPLY"$'\n'
+done
+
+# 5. breaking change
+breaking=""
+ask "Any BREAKING CHANGE?" "[y/N]"
+if [[ "$REPLY" =~ ^[Yy]$ ]]; then
+  while [[ -z "$breaking" ]]; do ask "Describe it:"; breaking=$REPLY; done
+fi
+
+# 6. refs
+ask "Refs" "(e.g. #42, optional)"
+refs=$REPLY
+
+# Build the message
+header=$type
+[[ -n "$scope" ]] && header+="($scope)"
+[[ -n "$breaking" ]] && header+="!"
+header+=": $subject"
+
+msg=$header
+[[ -n "$body" ]] && msg+=$'\n\n'"${body%$'\n'}"
+footer=""
+[[ -n "$breaking" ]] && footer+="BREAKING CHANGE: $breaking"$'\n'
+[[ -n "$refs" ]] && footer+="Refs: $refs"$'\n'
+[[ -n "$footer" ]] && msg+=$'\n\n'"${footer%$'\n'}"
+
+# Preview and confirm
+rule="${HINT}----------------------------------------${RESET}"
+printf '\n%s\n%s%s%s' "$rule" "$YELLOW$BOLD" "$header" "$RESET" >&2
+[[ "$msg" != "$header" ]] && printf '%s' "${msg#"$header"}" >&2
+printf '\n%s\n' "$rule" >&2
+ask "Commit?" "[Y/n/e(dit)]"
+case "$REPLY" in
+  [Nn]*) die "Aborted." ;;
+  [Ee]*) git commit -e -m "$msg" "$@" ;;
+  *)     git commit -m "$msg" "$@" ;;
+esac

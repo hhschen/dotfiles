@@ -1,35 +1,42 @@
 # vim:ft=gitconfig
 [user]
-	name = Hung Hsun Chen
-	email = 204702481+hhschen@users.noreply.github.com
-	signingkey = ~/.ssh/id_ed25519.pub
+    name = Hung Hsun Chen
+    email = 204702481+hhschen@users.noreply.github.com
+    signingkey = ~/.ssh/id_ed25519.pub
+
 [alias]
-	lg = log --oneline --graph --decorate --all
-	pl = "!git pull origin $(git rev-parse --abbrev-ref HEAD)"
-	ps = "!git push origin $(git rev-parse --abbrev-ref HEAD)"
-	st = status --short --branch
-	dlog = "!git hist | fzf | awk '{print $2}' | xargs -I {} git diff {}^ {}"
-	hist = log --pretty=format:\"%Cgreen%h %Creset%cd %Cblue[%cn] %Creset%s%C(yellow)%d%C(reset)\" --graph --date=relative --decorate --all
-	undo = reset --soft HEAD~1
-[color]
-	ui = auto
+    aliases = config --get-regexp ^alias
+    amend = commit --amend --no-edit
+    dlog = "!git log --all --oneline | fzf | cut -d' ' -f1 | xargs -r git show --format="
+    ds = diff --staged
+    fixup = "!git log --oneline -n 30 | fzf | cut -d' ' -f1 | xargs -r git commit --fixup"
+    gone = "!git fetch -p && git branch -vv | awk '/: gone]/{print $1}' | xargs -r git branch -D"
+    hist = log --graph --all --format='%Cgreen%h%Creset %cr %Cblue[%cn]%Creset %s%C(auto)%d'
+    last = log -1 --stat
+    pushf = push --force-with-lease
+    root = rev-parse --show-toplevel
+    st = status -sb
+    sw = "!git branch --format='%(refname:short)' | fzf | xargs -r git switch"
+    undo = reset --soft HEAD~1
+    unstage = restore --staged
+
 [commit]
-	gpgsign = true
-[core]
-	excludesfile = ~/.config/git/ignore
-	editor = nvim
-	ignorecase = false
-[diff]
-	tool = nvimdiff
-[difftool "nvimdiff"]
-	cmd = nvim -d \"$LOCAL\" \"$REMOTE\"
-	path =
+    gpgsign = true
+
+[difftool]
+    prompt = false
+
 [gpg]
-	format = ssh
-[mergetool "nvimdiff"]
-	cmd = nvim -d \"$LOCAL\" \"$REMOTE\" -ancestor \"$BASE\" -merge \"$MERGED\"
-	trustExitCode = true
+    format = ssh
+
 [init]
-	defaultBranch = main
+    defaultBranch = main
+
+[merge]
+    tool = nvimdiff
+
 [push]
-	default = simple
+    autoSetupRemote = true
+
+[rebase]
+    autoSquash = true

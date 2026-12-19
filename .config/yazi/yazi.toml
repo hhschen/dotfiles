@@ -1,8 +1,0 @@
-[mgr]
-show_hidden    = true
-title_format   = ""
-
-[opener]
-edit = [
-  { run = "nvim %s",  desc = "Neovim", for = "unix", block = true },
-]

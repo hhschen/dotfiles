@@ -1,29 +1,22 @@
 ---@type vim.lsp.Config
 return {
-  cmd = { 'lua-language-server' },
-  filetypes = { 'lua' },
-  settings = {
-    Lua = {
-      completion = { callSnippet = "Replace" },
-      diagnostic = {
-        globals = { "vim" },
-      },
-      doc = { privateName = "^_" },
-      runtime = { version = "LuaJIT" },
-      telemetry = { enable = false },
-      workspace = {
-        checkThirdParty = false,
-        library = { vim.env.VIMRUNTIME, "${3rd}/luv/library" },
-      },
+    on_attach = function(client)
+        client.server_capabilities.completionProvider.triggerCharacters =
+        { '.', ':', '#', '(' }
+    end,
+    settings = {
+        Lua = {
+            completion = {
+                callSnippet = "Replace",
+            },
+            runtime = { version = 'LuaJIT', path = vim.split(package.path, ';') },
+            workspace = {
+                ignoreSubmodules = true,
+            },
+            diagnostics = {
+                -- Don't analyze whole workspace, as it consumes too much CPU and RAM
+                workspaceDelay = -1,
+            },
+        },
     },
-  },
-  root_markers = {
-    '.git',
-    '.luarc.json',
-    '.luarc.jsonc',
-    '.stylua.toml',
-    'stylua.toml',
-    'selene.toml',
-    'selene.yml',
-  },
 }
