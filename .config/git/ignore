@@ -1,58 +1,70 @@
-# Filetype
-bower_components/
-.git/
-node_modules/
-tmp/
-*.aux
-.bundle
-*.dll
-*.dvi
-*.dSYM
+# Environment
 .env
+.env.*
+!.env.example
+!.env.sample
+
+# Build artifacts
+*.aux
+*.dSYM/
+*.dvi
 *.elc
 *.log
-.netrwhist
 *.o
 *.obj
-.python-version
-.pyc
-*.sw[po]
-.svn
-tags
-TAGS
-.zshrc.local
+*.py[cod]
+
+# Python
+__pycache__/
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.coverage
+htmlcov/
+
+# Archives and temporary files
+.bundle/
+*.stackdump
+*~
+.netrwhist
 
 # macOS
-.fseventsd
-.Spotlight-V100
-.TemporaryItems
+.fseventsd/
+.Spotlight-V100/
+.TemporaryItems/
+.Trashes/
 .DS_Store
-.AppleDouble
+.AppleDouble/
+._*
 .LSOverride
 
 # Linux
-*~
 .directory
 .Trash-*
+.fuse_hidden*
+.nfs*
 
 # Windows
 Thumbs.db
 ehthumbs.db
-*.stackdump
 [Dd]esktop.ini
 
 # Vim / Neovim
 .vim/plugged/
 .vim/autoload/plug.vim
 .vim/bundle/
-.vimrc_sample
-.luarc.json
-lazy-lock.json
+*.sw?
+tags
+TAGS
 
 # zsh
-.zcompdump
+.zcompdump*
 .zsh_history
-.zsh_sessions
+.zsh_sessions/
+.zshrc.local
 
 # Other
-.vscode/
+.svn/
+

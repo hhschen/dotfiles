@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# A small system info tool, mostly bash builtins
+
+c=$'\e[1;34m' r=$'\e[0m'
+read1() { local v=; [[ -r $1 ]] && read -r v < "$1"; printf '%s' "$v"; }
+
+# OS / kernel / host
+os=Linux
+if [[ -r /etc/os-release ]]; then . /etc/os-release; os=${PRETTY_NAME:-$NAME}; fi
+kernel=$(read1 /proc/sys/kernel/osrelease)
+name=$(read1 /sys/class/dmi/id/product_name)
+ver=$(read1 /sys/class/dmi/id/product_version)
+host="$name${ver:+ $ver}"
+
+# uptime
+up=$(read1 /proc/uptime); up=${up%%.*}
+uptime_s="$((up/86400))d $((up%86400/3600))h $((up%3600/60))m"
+((up < 86400)) && uptime_s=${uptime_s#0d }
+
+# CPU
+cpu= threads=0
+while IFS=: read -r k v; do
+  case $k in
+    "model name"*) cpu=${v# } ;;
+    processor*) ((threads++)) ;;
+  esac
+done < /proc/cpuinfo
+cpu=${cpu//'(R)'/}; cpu=${cpu//'(TM)'/}; cpu=${cpu/ CPU/}; cpu=${cpu%% @*}
+
+# memory (values in kB)
+while read -r k v _; do
+  case $k in
+    MemTotal:) total=$v ;;
+    MemAvailable:) avail=$v ;;
+  esac
+done < /proc/meminfo
+mem="$(((total-avail)/1024)) / $((total/1024)) MiB ($(((total-avail)*100/total))%)"
+
+# disk
+{ read -r _; read -r _ size used _ pct _; } < <(df -Ph / 2>/dev/null)
+disk="$used / $size ($pct)"
+
+# battery
+bat=
+for d in /sys/class/power_supply/BAT*; do
+  [[ -r $d/capacity ]] || continue
+  bat+="${bat:+, }$(read1 "$d/capacity")% [$(read1 "$d/status")]"
+done
+
+# packages
+pkgs=
+if command -v pacman >/dev/null; then
+  mapfile -t p < <(pacman -Qq); pkgs="${#p[@]} (pacman)"
+elif command -v dpkg-query >/dev/null; then
+  mapfile -t p < <(dpkg-query -f '.\n' -W); pkgs="${#p[@]} (dpkg)"
+elif command -v rpm >/dev/null; then
+  mapfile -t p < <(rpm -qa); pkgs="${#p[@]} (rpm)"
+fi
+
+# desktop session and terminal
+wm=${XDG_CURRENT_DESKTOP:-${XDG_SESSION_DESKTOP:-}}
+command -v pgrep >/dev/null && pgrep -x noctalia >/dev/null && wm+="${wm:+ + }Noctalia"
+term=${TERM:-}
+shell="bash ${BASH_VERSION%%(*}"
+
+# header: user@hostname and an underline of the same width
+user=${USER:-$(id -un)}
+hname=$(read1 /proc/sys/kernel/hostname)
+line="$user@$hname"
+info=("$c$user$r@$c$hname$r" "${line//?/-}")
+
+# append "label: value", skipping empty values
+add() { [[ -n $2 ]] && info+=("$c$1$r: $2"); }
+add OS "$os"
+add Host "$host"
+add Kernel "$kernel"
+add Uptime "$uptime_s"
+add Packages "$pkgs"
+add Shell "$shell"
+add WM "$wm"
+add Terminal "$term"
+add CPU "$cpu${threads:+ ($threads)}"
+add Memory "$mem"
+add "Disk (/)" "$disk"
+add Battery "$bat"
+
+echo
+printf '  %s\n' "${info[@]}"
+echo

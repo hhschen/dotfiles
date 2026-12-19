@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+
+mapfile -t pkgs < <(
+  pacman -Slq | fzf -m \
+    --height=60% \
+    --layout=reverse \
+    --border \
+    --prompt='pacman> ' \
+    --preview 'pacman -Si {}' \
+    --preview-window 'right:60%:wrap' \
+    --bind 'ctrl-/:toggle-preview'
+)
+
+(( ${#pkgs[@]} )) || exit 0
+
+doas pacman -S --needed "${pkgs[@]}"
