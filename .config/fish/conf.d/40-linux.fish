@@ -1,15 +1,6 @@
 # Linux only
 test (uname) = Linux; or return
 
-# tty1 autostart umbriel (only if installed)
-if status is-login
-    and status is-interactive
-    and test -z "$WAYLAND_DISPLAY"
-    and test "$XDG_VTNR" = 1
-    and command -q start-umbriel
-    exec start-umbriel
-end
-
 status is-interactive; or return
 
 if test "$TERM" = linux
