@@ -4,7 +4,7 @@
 #        or: sh bootstrap.sh     (first run: clone + choose + checkout)
 #        sh bootstrap.sh          (later: re-choose; adds/removes on disk)
 set -eu
-
+cd "$HOME"
 REPO="${DOTFILES_REPO:-git@github.com:hhschen/dotfiles.git}"
 GIT_DIR="${DOTFILES_DIR:-$HOME/.local/share/dotfiles}"
 
