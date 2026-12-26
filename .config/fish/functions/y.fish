@@ -1,8 +1,5 @@
-function y
-	set tmp (mktemp -t "yazi-cwd.XXXXXX")
-	command yazi $argv --cwd-file="$tmp"
-	if read -z cwd < "$tmp"; and [ "$cwd" != "$PWD" ]; and test -d "$cwd"
-		builtin cd -- "$cwd"
-	end
-	command rm -f -- "$tmp"
+command -q pd; or return
+
+function y --description "Browser directory, cd on quit"
+    set -l dest (pd $argv); and cd -- $dest
 end
