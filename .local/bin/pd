@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""Minimal directory browser in the spirit of Neovim's dir.lua.
+
+Usage: cd (pd [DIR])
+
+Draws on /dev/tty and prints the final directory to stdout, or the current
+one if cancelled. It never modifies the filesystem.
+
+  j k / arrows  move          gg G      first / last
+  l Enter       open dir      ^D ^U     half page
+  h -           parent dir    / n N     search, next, previous
+  q             quit and cd   ^C        quit without cd
+"""
+import curses
+import locale
+import os
+import sys
+import unicodedata
+
+
+def listing(path):
+    """Return ([(name, is_dir)], error): directories first, then by name."""
+    try:
+        with os.scandir(path) as it:
+            entries = [(e.name, e.is_dir()) for e in it]
+    except OSError as err:
+        return [], err.strerror
+    return sorted(entries, key=lambda e: (not e[1], e[0].lower())), ""
+
+
+def clip(text, width):
+    """Make text printable and cut it to a number of terminal columns."""
+    out, used = "", 0
+    for ch in text:
+        ch = ch if ch.isprintable() else "?"
+        used += 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+        if used > width:
+            break
+        out += ch
+    return out
+
+
+def find(entries, query, start, step=1):
+    """Index of the next name containing query (wraps), or None."""
+    for i in range(len(entries)):
+        j = (start + i * step) % len(entries)
+        if query.lower() in entries[j][0].lower():
+            return j
+    return None
+
+
+def browse(scr, path):
+    curses.raw()  # deliver ^C as a key
+    curses.curs_set(0)
+    curses.use_default_colors()
+    seen = {}  # path -> name under the cursor when we left it
+    query, typing, origin, pending = "", False, 0, ""
+
+    def load(new):
+        entries, err = listing(new)
+        names = [name for name, _ in entries]
+        last = seen.get(new)
+        return entries, err, names.index(last) if last in names else 0
+
+    entries, msg, cur = load(path)
+    top = 0
+    while True:
+        rows, cols = scr.getmaxyx()
+        page = max(rows - 2, 1)
+        top = max(min(top, cur), cur - page + 1)
+        lines = [(path, curses.A_BOLD)]
+        for i, (name, is_dir) in enumerate(entries[top:top + page], top):
+            attr = curses.A_NORMAL if is_dir else curses.A_DIM
+            lines.append((name + "/" * is_dir,
+                          attr | (curses.A_REVERSE if i == cur else 0)))
+        scr.erase()
+        for y, (text, attr) in enumerate(lines[:rows]):
+            scr.addstr(y, 0, clip(text, cols - 1), attr)
+        if rows > 1:
+            scr.addstr(rows - 1, 0,
+                       clip("/" + query if typing else msg, cols - 1))
+        scr.refresh()
+
+        try:
+            key = scr.get_wch()
+        except curses.error:
+            continue
+        msg = ""
+        if key == "\x03":
+            return None
+
+        if typing:
+            if key in ("\n", "\r"):
+                typing = False
+            elif key == "\x1b":
+                typing, cur = False, origin
+            else:
+                if key in (curses.KEY_BACKSPACE, "\x7f", "\b"):
+                    if not query:
+                        typing = False
+                    query = query[:-1]
+                elif isinstance(key, str) and key.isprintable():
+                    query += key
+                hit = find(entries, query, origin) if query else origin
+                cur = origin if hit is None else hit
+            continue
+
+        combo, pending = pending + str(key), ""
+        last = max(len(entries) - 1, 0)
+        if key == "q":
+            return path
+        elif key in ("j", curses.KEY_DOWN):
+            cur = min(cur + 1, last)
+        elif key in ("k", curses.KEY_UP):
+            cur = max(cur - 1, 0)
+        elif key == "\x04":
+            cur = min(cur + page // 2, last)
+        elif key == "\x15":
+            cur = max(cur - page // 2, 0)
+        elif combo == "gg":
+            cur = 0
+        elif key == "g":
+            pending = "g"
+        elif key == "G":
+            cur = last
+        elif key == "/":
+            query, typing, origin = "", True, cur
+        elif key in ("n", "N") and query and entries:
+            step = 1 if key == "n" else -1
+            hit = find(entries, query, cur + step, step)
+            if hit is None:
+                msg = "not found: " + query
+            else:
+                cur = hit
+        elif key in ("h", "-", curses.KEY_LEFT):
+            parent = os.path.dirname(path)
+            if parent != path:
+                seen[parent] = os.path.basename(path)
+                path, top = parent, 0
+                entries, msg, cur = load(path)
+        elif key in ("l", "\n", "\r", curses.KEY_RIGHT):
+            if entries and entries[cur][1]:
+                new = os.path.join(path, entries[cur][0])
+                found = load(new)
+                if found[1]:
+                    msg = found[1]
+                else:
+                    seen[path] = entries[cur][0]
+                    path, top = new, 0
+                    entries, msg, cur = found
+
+
+def main():
+    here = os.environ.get("PWD") or os.getcwd()
+    result = None
+    # stdout is captured by the shell, so point fd 1 at the terminal for curses.
+    out = os.dup(1)
+    try:
+        start = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else here)
+        if not os.path.isdir(start):
+            sys.exit(f"pd: not a directory: {start}")
+        locale.setlocale(locale.LC_ALL, "")
+        os.environ.setdefault("ESCDELAY", "25")
+        os.dup2(os.open("/dev/tty", os.O_RDWR), 1)
+        result = curses.wrapper(browse, start)
+    finally:
+        # Always print a directory: a bare `cd` would go to $HOME.
+        os.write(out, os.fsencode(result or here) + b"\n")
+
+
+if __name__ == "__main__":
+    main()
