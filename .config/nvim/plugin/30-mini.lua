@@ -18,10 +18,17 @@ now_if_args(function()
 end)
 
 now_if_args(function()
+    -- Show items without kind as blank instead of literal 'Unknown'
+    vim.lsp.protocol.CompletionItemKind[0] = ' '
+
     local process_items_opts = { kind_priority = { Text = -1, Snippet = 99 } }
     local process_items = function(items, base)
+        for _, item in ipairs(items) do
+            item.kind = item.kind or 0
+        end
         return MiniCompletion.default_process_items(items, base, process_items_opts)
     end
+
 
     require('mini.completion').setup({
         lsp_completion = {
