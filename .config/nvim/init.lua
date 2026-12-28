@@ -1,5 +1,6 @@
-if vim.loader then
-    vim.loader.enable()
+do
+  vim.loader.enable()
+  vim.o.exrc = true
 end
 
 vim.pack.add({ "https://github.com/nvim-mini/mini.nvim" }) -- bootstrap mini.nvim
