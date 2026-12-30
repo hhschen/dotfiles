@@ -13,8 +13,7 @@ background-blur = 20
 background = #031219
 
 # Font
-font-family = FiraCode Nerd Font
-font-size = 13
+font-family = Lilex Nerd Font
 
 # Cursor/Mouse
 cursor-style = block
@@ -37,3 +36,4 @@ auto-update-channel = stable
 confirm-close-surface = false
 shell-integration-features = no-cursor
 quit-after-last-window-closed = true
+config-file = ?local
